@@ -1,137 +1,81 @@
 package main
 
 import (
+	"context"
 	"fmt"
-	"sync"
+	"time"
+
+	"github.com/rasoolharlym8/CockroachDB/pkg/queryfrontend/queryrange"
 )
 
-// Event represents an MVCC event emitted by the rangefeed.
-type Event struct {
-	Key       string
-	Timestamp int64
-	Value     string
-}
-
-// Deduplicator filters out duplicate MVCC events during range lease handoffs.
-type Deduplicator struct {
-	mu       sync.Mutex
-	emitted  map[string]int64 // Key -> Max Timestamp emitted
-	frontier int64            // Current resolved timestamp (checkpoint)
-}
-
-// NewDeduplicator creates a new Deduplicator instance.
-func NewDeduplicator() *Deduplicator {
-	return &Deduplicator{
-		emitted: make(map[string]int64),
-	}
-}
-
-// ShouldEmit returns true if the event should be emitted to the sink.
-// It filters out duplicate events based on the key and MVCC timestamp.
-func (d *Deduplicator) ShouldEmit(event Event) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	// If the event's timestamp is less than or equal to the current resolved frontier,
-	// it has already been checkpointed and should not be re-emitted.
-	if event.Timestamp <= d.frontier {
-		return false
-	}
-
-	// Check if we have already emitted this key at a timestamp >= the event's timestamp.
-	if lastTimestamp, ok := d.emitted[event.Key]; ok {
-		if event.Timestamp <= lastTimestamp {
-			return false
-		}
-	}
-
-	// Record the emission of this version.
-	d.emitted[event.Key] = event.Timestamp
-	return true
-}
-
-// UpdateFrontier updates the resolved timestamp frontier and prunes the cache.
-func (d *Deduplicator) UpdateFrontier(frontier int64) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if frontier > d.frontier {
-		d.frontier = frontier
-		// Prune the cache: any cached event with a timestamp <= the new frontier
-		// can be safely removed because no future events will have a timestamp <= frontier.
-		for key, ts := range d.emitted {
-			if ts <= d.frontier {
-				delete(d.emitted, key)
-			}
-		}
-	}
-}
-
 func main() {
-	fmt.Println("Running Changefeed Deduplication Simulation...")
+	fmt.Println("🚀 Iniciando Simulação do Query Frontend (CockroachDB)...")
 
-	// Create a deduplicator
-	dedup := NewDeduplicator()
+	cache := queryrange.NewMemoryCache()
+	rt := queryrange.NewTenantRoutingTable()
+	qf := queryrange.NewQueryFrontend(cache, rt)
 
-	// Simulate a sequence of events and lease handoffs
-	// Initial state: frontier is 0
-	events := []Event{
-		{Key: "k1", Timestamp: 10, Value: "v1"},
-		{Key: "k2", Timestamp: 12, Value: "v2"},
+	tenantID := "tenant-alpha"
+	req := queryrange.QueryRequest{QueryString: "sum(rate(container_cpu_usage_seconds_total[5m]))"}
+
+	ctx := context.Background()
+
+	// 1. Primeira Execução (Cache Miss -> Salva no Cache)
+	executor1 := func() (*queryrange.Response, error) {
+		return &queryrange.Response{Data: "cpu-usage-data-v1", IsPartial: false}, nil
+	}
+	resp1, err := qf.ExecuteQuery(ctx, tenantID, req, executor1)
+	if err != nil {
+		fmt.Printf("❌ Erro 1: %v\n", err)
+	} else {
+		fmt.Printf("✅ Query 1 executada: %s (Epoch: %d)\n", resp1.Data, resp1.ShardEpoch)
 	}
 
-	var sink []Event
-	for _, ev := range events {
-		if dedup.ShouldEmit(ev) {
-			sink = append(sink, ev)
-		}
+	// 2. Segunda Execução (Cache Hit na mesma topologia)
+	executor2 := func() (*queryrange.Response, error) {
+		return &queryrange.Response{Data: "cpu-usage-data-v2", IsPartial: false}, nil
+	}
+	resp2, err := qf.ExecuteQuery(ctx, tenantID, req, executor2)
+	if err != nil {
+		fmt.Printf("❌ Erro 2: %v\n", err)
+	} else {
+		fmt.Printf("✅ Query 2 (Cache Hit): %s (Epoch: %d)\n", resp2.Data, resp2.ShardEpoch)
 	}
 
-	// Update frontier to 10 (checkpoint)
-	dedup.UpdateFrontier(10)
+	// 3. Simular Rebalanceamento do Shard (Muda o Epoch de roteamento do tenant)
+	fmt.Println("\n🔄 Disparando rebalanceamento de shards (Shuffle-Sharding Rebalance)...")
+	rt.UpdateEpoch(tenantID)
 
-	// More events
-	events2 := []Event{
-		{Key: "k1", Timestamp: 15, Value: "v1-new"},
-		{Key: "k3", Timestamp: 18, Value: "v3"},
+	// 4. Terceira Execução (Cache Miss na nova topologia, pois a chave rotacionou!)
+	executor3 := func() (*queryrange.Response, error) {
+		return &queryrange.Response{Data: "cpu-usage-data-v3-new-shards", IsPartial: false}, nil
 	}
-	for _, ev := range events2 {
-		if dedup.ShouldEmit(ev) {
-			sink = append(sink, ev)
-		}
-	}
-
-	// Simulate a lease handoff. The new leaseholder starts a new rangefeed from the last checkpoint (10).
-	// It re-emits events that occurred after 10, some of which were already processed (k1@15, k3@18).
-	duplicateEvents := []Event{
-		{Key: "k1", Timestamp: 15, Value: "v1-new"}, // Duplicate
-		{Key: "k3", Timestamp: 18, Value: "v3"},     // Duplicate
-		{Key: "k2", Timestamp: 20, Value: "v2-new"}, // New event
+	resp3, err := qf.ExecuteQuery(ctx, tenantID, req, executor3)
+	if err != nil {
+		fmt.Printf("❌ Erro 3: %v\n", err)
+	} else {
+		fmt.Printf("✅ Query 3 (Nova Topologia): %s (Epoch: %d)\n", resp3.Data, resp3.ShardEpoch)
 	}
 
-	for _, ev := range duplicateEvents {
-		if dedup.ShouldEmit(ev) {
-			sink = append(sink, ev)
-		}
+	// 5. Simular Alteração Mid-Flight (Rebalanceamento ocorre durante a execução da query)
+	fmt.Println("\n⚡ Iniciando query com rebalanceamento concorrente mid-flight...")
+	req2 := queryrange.QueryRequest{QueryString: "sum(rate(container_cpu_usage_seconds_total[10m]))"}
+	executor4 := func() (*queryrange.Response, error) {
+		time.Sleep(10 * time.Millisecond) // Simular latência
+		return &queryrange.Response{Data: "partial-data", IsPartial: false}, nil
 	}
 
-	// Verify the sink contents
-	expected := []Event{
-		{Key: "k1", Timestamp: 10, Value: "v1"},
-		{Key: "k2", Timestamp: 12, Value: "v2"},
-		{Key: "k1", Timestamp: 15, Value: "v1-new"},
-		{Key: "k3", Timestamp: 18, Value: "v3"},
-		{Key: "k2", Timestamp: 20, Value: "v2-new"},
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		rt.UpdateEpoch(tenantID) // Rebalanceamento mid-flight!
+	}()
+
+	resp4, err := qf.ExecuteQuery(ctx, tenantID, req2, executor4)
+	if err != nil {
+		fmt.Printf("🛡️  Sucesso Guardrail: Execução abortada corretamente: %v\n", err)
+	} else {
+		fmt.Printf("❌ Falha Guardrail: Query aceitou dados inconsistentes: %s (Epoch: %d)\n", resp4.Data, resp4.ShardEpoch)
 	}
 
-	if len(sink) != len(expected) {
-		panic(fmt.Sprintf("Expected %d events, got %d", len(expected), len(sink)))
-	}
-
-	for i, ev := range sink {
-		if ev != expected[i] {
-			panic(fmt.Sprintf("Mismatch at index %d: expected %+v, got %+v", i, expected[i], ev))
-		}
-	}
-
-	fmt.Println("Simulation passed successfully! No duplicate events emitted.")
+	fmt.Printf("\n📊 Total de queries bem-sucedidas registradas no Query Frontend: %d\n", qf.SuccessfulQueries)
 }
